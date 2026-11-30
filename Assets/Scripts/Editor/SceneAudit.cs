@@ -18,8 +18,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using UnityEditor;
+using UnityEditor.Animations;
 using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace EditorTools
 {
@@ -224,6 +226,7 @@ namespace EditorTools
             RegisterChecker("CraftView 引用完整", CheckCraftViewRefs);
             RegisterChecker("ToastView 存在", CheckToastView);
             RegisterChecker("CameraFollow 引用完整", CheckCameraFollow);
+            RegisterChecker("准星 MVC 配置", CheckCrosshairMvc);
             RegisterChecker("角色输入与动画桥接", CheckCharacterPresentation);
             RegisterChecker("敌人 AI 组件完整", CheckEnemyAI);
             RegisterChecker("敌人掉落配置", CheckEnemyLoot);
@@ -371,6 +374,107 @@ namespace EditorTools
             return new CheckResult(true, "CameraFollow 存在且 target 已赋值");
         }
 
+        /// <summary> 准星必须唯一、居中、不拦截射线，并与唯一玩家和主相机共享同一目标。 </summary>
+        private static CheckResult CheckCrosshairMvc()
+        {
+            var issues = new List<string>();
+            CrosshairView[] views = UnityEngine.Object.FindObjectsOfType<CrosshairView>(true);
+            if (views.Length != 1)
+            {
+                issues.Add($"场景应有且仅有 1 个 CrosshairView，当前={views.Length}");
+            }
+            else
+            {
+                CrosshairView view = views[0];
+                var viewObject = new SerializedObject(view);
+                Graphic graphic = GetRef(viewObject, "crosshairGraphic") as Graphic;
+                if (!view.enabled || !view.gameObject.activeInHierarchy)
+                    issues.Add($"{view.name}: CrosshairView 未启用");
+                if (graphic == null)
+                    issues.Add($"{view.name}: crosshairGraphic 未赋值");
+                else
+                {
+                    if (graphic.raycastTarget)
+                        issues.Add($"{view.name}: Graphic.raycastTarget 必须关闭，避免准星挡屏幕输入");
+                    RectTransform rect = graphic.rectTransform;
+                    if (rect.anchorMin != new Vector2(0.5f, 0.5f)
+                        || rect.anchorMax != new Vector2(0.5f, 0.5f)
+                        || rect.pivot != new Vector2(0.5f, 0.5f)
+                        || rect.anchoredPosition.sqrMagnitude > 0.01f)
+                    {
+                        issues.Add($"{view.name}: 准星 RectTransform 必须锚定屏幕中心且 Anchored Position 为 0");
+                    }
+                }
+                if (view.GetComponentInParent<Canvas>(true) == null)
+                    issues.Add($"{view.name}: 层级中缺少 Canvas");
+            }
+
+            CharacterRoot player = FindUniqueActivePlayer(issues);
+            if (player != null && player.GetComponentInChildren<EquipmentController>(true) == null)
+                issues.Add($"{player.name}: 玩家缺少 EquipmentController，无法判定远程武器瞄准状态");
+
+            Camera mainCamera = Camera.main;
+            if (mainCamera == null)
+            {
+                issues.Add("场景缺少带 MainCamera Tag 的相机");
+            }
+            else
+            {
+                CameraFollow follow = mainCamera.GetComponent<CameraFollow>();
+                if (follow == null)
+                {
+                    issues.Add($"{mainCamera.name}: 主相机缺少 CameraFollow");
+                }
+                else if (player != null)
+                {
+                    Transform target = GetRef(new SerializedObject(follow), "target") as Transform;
+                    CharacterRoot targetRoot = ResolveCharacterRoot(target);
+                    if (targetRoot != player)
+                        issues.Add($"{mainCamera.name}: CameraFollow.target 未指向唯一玩家 {player.name}");
+                }
+            }
+
+            return issues.Count == 0
+                ? new CheckResult(true, "唯一玩家、主相机与居中准星配置一致，且准星不拦截 UI 射线")
+                : new CheckResult(false, string.Join("；", issues));
+        }
+
+        /// <summary> 查找唯一启用的玩家角色；编辑模式按序列化身份判定，避免依赖未执行的 Awake。 </summary>
+        private static CharacterRoot FindUniqueActivePlayer(List<string> issues)
+        {
+            CharacterRoot[] roots = UnityEngine.Object.FindObjectsOfType<CharacterRoot>(true);
+            CharacterRoot player = null;
+            int playerCount = 0;
+            for (int i = 0; i < roots.Length; i++)
+            {
+                CharacterRoot root = roots[i];
+                if (root == null || !root.gameObject.activeInHierarchy) continue;
+
+                SerializedProperty controlled = new SerializedObject(root).FindProperty("isPlayerControlled");
+                if (controlled == null || !controlled.boolValue) continue;
+                if (root.GetComponentInChildren<IAIInputProvider>(true) != null) continue;
+
+                player = root;
+                playerCount++;
+            }
+
+            if (playerCount != 1)
+            {
+                issues.Add($"场景应有且仅有 1 个启用的玩家 CharacterRoot，当前={playerCount}");
+                return null;
+            }
+
+            return player;
+        }
+
+        /// <summary> 从相机目标根、父级或子级解析角色根，保持与 CameraFollow 的运行时规则一致。 </summary>
+        private static CharacterRoot ResolveCharacterRoot(Transform target)
+        {
+            if (target == null) return null;
+            CharacterRoot root = target.GetComponentInParent<CharacterRoot>();
+            return root != null ? root : target.GetComponentInChildren<CharacterRoot>(true);
+        }
+
         /// <summary> 角色必须有唯一输入源；启用表现层时必须能找到 Animator 与角色根 </summary>
         private static CheckResult CheckCharacterPresentation()
         {
@@ -397,13 +501,133 @@ namespace EditorTools
 
                 CharacterAnimationController presentation =
                     root.GetComponentInChildren<CharacterAnimationController>(true);
-                if (presentation != null && root.GetComponentInChildren<Animator>(true) == null)
+                Animator animator = root.GetComponentInChildren<Animator>(true);
+                if (presentation == null)
+                {
+                    issues.Add($"{root.name}: 缺少 CharacterAnimationController");
+                }
+                else if (animator == null)
+                {
                     issues.Add($"{root.name}: 已挂 CharacterAnimationController 但缺少 Animator");
+                }
+                else
+                {
+                    ValidateAnimatorContract(root, animator, issues);
+                }
             }
 
             return issues.Count == 0
-                ? new CheckResult(true, $"{roots.Length} 个角色的输入源与动画层级有效")
+                ? new CheckResult(true, $"{roots.Length} 个角色的输入源与 Animator 攻击契约有效")
                 : new CheckResult(false, string.Join("；", issues));
+        }
+
+        /// <summary> 校验 Animator 的公共攻击参数，以及玩家近战控制器的 Base Layer Attack 状态。 </summary>
+        private static void ValidateAnimatorContract(
+            CharacterRoot root,
+            Animator animator,
+            List<string> issues)
+        {
+            RuntimeAnimatorController runtimeController = animator.runtimeAnimatorController;
+            if (runtimeController == null)
+            {
+                issues.Add($"{root.name}: Animator 未配置 RuntimeAnimatorController");
+                return;
+            }
+
+            if (!HasAnimatorParameter(animator, "Attack", AnimatorControllerParameterType.Trigger))
+                issues.Add($"{root.name}: Animator 缺少 Attack Trigger，攻击动作不会播放");
+
+            SerializedProperty playerControlled = new SerializedObject(root).FindProperty("isPlayerControlled");
+            if (playerControlled == null || !playerControlled.boolValue) return;
+
+            CharacterAnimationController presentation =
+                root.GetComponentInChildren<CharacterAnimationController>(true);
+            RuntimeAnimatorController meleeController = presentation == null
+                ? null
+                : GetRef(new SerializedObject(presentation), "meleeController") as RuntimeAnimatorController;
+            CharacterConfig characterConfig = GetRef(new SerializedObject(root), "config") as CharacterConfig;
+            WeaponConfig meleeWeapon = FindInitialMeleeWeapon(characterConfig);
+            RuntimeAnimatorController effectiveMeleeController = meleeWeapon != null
+                && meleeWeapon.animatorController != null
+                ? meleeWeapon.animatorController
+                : meleeController;
+
+            if (effectiveMeleeController == null)
+            {
+                issues.Add($"{root.name}: 玩家未配置近战 Animator Controller，锯子无法播放全身攻击");
+                return;
+            }
+
+            AnimatorController concreteController = UnwrapAnimatorController(effectiveMeleeController);
+            if (concreteController == null)
+            {
+                issues.Add($"{root.name}: 无法解析近战 Animator Controller 的 Base Layer 契约");
+                return;
+            }
+
+            AnimatorControllerLayer[] layers = concreteController.layers;
+            if (layers == null || layers.Length == 0
+                || !StateMachineContainsState(layers[0].stateMachine, "Attack"))
+            {
+                issues.Add($"{root.name}: 近战 Animator 的 Base Layer 缺少 Attack 状态，锯子全身攻击未接线");
+            }
+        }
+
+        /// <summary> 查找指定名称和类型的 Animator 参数。 </summary>
+        private static bool HasAnimatorParameter(
+            Animator animator,
+            string parameterName,
+            AnimatorControllerParameterType parameterType)
+        {
+            AnimatorControllerParameter[] parameters = animator.parameters;
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                AnimatorControllerParameter parameter = parameters[i];
+                if (parameter.name == parameterName && parameter.type == parameterType)
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary> 从角色初始装备中找首把近战武器，用于确定玩家实际使用的近战动画集。 </summary>
+        private static WeaponConfig FindInitialMeleeWeapon(CharacterConfig config)
+        {
+            if (config == null || config.initialWeapons == null) return null;
+            for (int i = 0; i < config.initialWeapons.Length; i++)
+            {
+                WeaponConfig weapon = config.initialWeapons[i];
+                if (weapon != null && weapon.type == WeaponType.Melee)
+                    return weapon;
+            }
+            return null;
+        }
+
+        /// <summary> 展开 AnimatorOverrideController，返回可检查状态机结构的基础控制器。 </summary>
+        private static AnimatorController UnwrapAnimatorController(RuntimeAnimatorController controller)
+        {
+            RuntimeAnimatorController current = controller;
+            while (current is AnimatorOverrideController overrideController)
+                current = overrideController.runtimeAnimatorController;
+            return current as AnimatorController;
+        }
+
+        /// <summary> 递归检查状态机及其子状态机是否包含指定状态。 </summary>
+        private static bool StateMachineContainsState(AnimatorStateMachine stateMachine, string stateName)
+        {
+            if (stateMachine == null || string.IsNullOrEmpty(stateName)) return false;
+            ChildAnimatorState[] states = stateMachine.states;
+            for (int i = 0; i < states.Length; i++)
+            {
+                AnimatorState state = states[i].state;
+                if (state != null && state.name == stateName) return true;
+            }
+
+            ChildAnimatorStateMachine[] childMachines = stateMachine.stateMachines;
+            for (int i = 0; i < childMachines.Length; i++)
+            {
+                if (StateMachineContainsState(childMachines[i].stateMachine, stateName)) return true;
+            }
+            return false;
         }
 
         /// <summary> 敌人 AI：Brain 的角色/输入/配置缺一都会静默失效 </summary>

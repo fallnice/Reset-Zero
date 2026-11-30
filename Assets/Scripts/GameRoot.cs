@@ -21,6 +21,7 @@ public class GameRoot : MonoBehaviour
     public BonusController BonusController { get; private set; }
     public QuestController QuestController { get; private set; }
     public GameplayFeedbackController GameplayFeedbackController { get; private set; }
+    public CrosshairController CrosshairController { get; private set; }
     public UIController UIController { get; private set; }
 
     [Header("任务系统")]
@@ -84,6 +85,9 @@ public class GameRoot : MonoBehaviour
         GameplayFeedbackController = new GameplayFeedbackController(new ItemDao());
         GameplayFeedbackController.Initialize();
 
+        CrosshairController = new CrosshairController();
+        CrosshairController.Initialize();
+
         QuestController = new QuestController(BagController, new QuestDao());
         if (questDefinition == null)
         {
@@ -131,8 +135,8 @@ public class GameRoot : MonoBehaviour
         // 初始化失败（如缺 SqliteManager）时不再处理输入，避免空引用
         if (!_initialized) return;
 
-        // 延迟注入玩家 CombatStats 到 BonusController
-        ResolvePlayerCombatStats();
+        // 延迟解析玩家，并把共享运行依赖一次性注入各业务控制器
+        ResolvePlayerCharacter();
 
         // 延迟获取 UI 输入提供者（角色可能在 GameRoot 之后才初始化，首次非 null 后缓存）
         if (_uiInput == null)
@@ -183,21 +187,29 @@ public class GameRoot : MonoBehaviour
     }
 
     /// <summary>
-    /// 延迟查找玩家角色并把其 CombatStats 注入 BonusController；
-    /// 角色可能在 GameRoot 之后才初始化，首次非 null 后缓存不再查找。
+    /// 延迟查找唯一玩家角色并注入共享依赖；角色可能在 GameRoot 之后才初始化，缓存后不再扫描。
     /// </summary>
-    private void ResolvePlayerCombatStats()
+    private void ResolvePlayerCharacter()
     {
-        if (BonusController == null || _playerCharacter != null) return;
+        if (_playerCharacter != null) return;
 
         CharacterRoot[] roots = FindObjectsOfType<CharacterRoot>();
         for (int i = 0; i < roots.Length; i++)
         {
-            if (roots[i] != null && roots[i].IsPlayerControlled)
+            CharacterRoot root = roots[i];
+            if (root == null || !root.IsPlayerControlled) continue;
+
+            if (_playerCharacter != null)
             {
-                _playerCharacter = roots[i];
-                break;
+                if (!_playerCharacterMissingWarned)
+                {
+                    _playerCharacterMissingWarned = true;
+                    Debug.LogWarning("[GameRoot] 场景中存在多个玩家 CharacterRoot，将使用首个已启用玩家");
+                }
+                continue;
             }
+
+            _playerCharacter = root;
         }
 
         if (_playerCharacter == null)
@@ -205,12 +217,29 @@ public class GameRoot : MonoBehaviour
             if (!_playerCharacterMissingWarned)
             {
                 _playerCharacterMissingWarned = true;
-                Debug.LogWarning("[GameRoot] 未找到玩家 CharacterRoot，加成道具暂不可用");
+                Debug.LogWarning("[GameRoot] 未找到玩家 CharacterRoot，加成道具与准星暂不可用");
             }
             return;
         }
 
-        BonusController.SetCombatStats(_playerCharacter.Context.CombatStats);
+        if (BonusController == null)
+            Debug.LogWarning("[GameRoot] BonusController 未初始化，玩家加成道具不可用");
+        else if (_playerCharacter.Context == null)
+            Debug.LogWarning("[GameRoot] 玩家 CharacterContext 未初始化，玩家加成道具不可用");
+        else
+            BonusController.SetCombatStats(_playerCharacter.Context.CombatStats);
+
+        if (CrosshairController == null)
+            Debug.LogWarning("[GameRoot] CrosshairController 未初始化，玩家准星不可用");
+        else
+            CrosshairController.SetAimStateProvider(_playerCharacter);
+    }
+
+    /// <summary> 在角色完成本帧状态更新后同步准星，避免跨 MonoBehaviour 的 Update 顺序造成一帧延迟。 </summary>
+    private void LateUpdate()
+    {
+        if (!_initialized) return;
+        CrosshairController?.Tick();
     }
 
     /// <summary> 新场景加载后为其中的任务发布者注入持久化任务控制器。 </summary>
@@ -237,6 +266,7 @@ public class GameRoot : MonoBehaviour
     {
         SceneManager.sceneLoaded -= HandleSceneLoaded;
         GameplayFeedbackController?.Dispose();
+        CrosshairController?.Dispose();
         QuestController?.Dispose();
         if (Instance == this) Instance = null;
     }

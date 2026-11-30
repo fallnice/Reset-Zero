@@ -36,6 +36,8 @@ namespace Core
         public const string UI_ForceClose_Bag = "ui_force_close_bag";  // 角色死亡/过场时强制关闭背包
         public const string UI_Toast         = "ui_toast";            // (string message) 全局浮动提示
         public const string UI_ModalChanged  = "ui_modal_changed";    // (bool isModalOpen) 任一模态面板打开/关闭
+        public const string Crosshair_Changed = "crosshair_changed";  // (bool isVisible) 玩家准星显隐变化
+        public const string Crosshair_Query = "crosshair_query";      // 准星 View 启用后查询当前显隐状态
 
         // ===== 角色系统 =====
         public const string Character_StateChanged = "character_state_changed"; // (oldState, newState)
