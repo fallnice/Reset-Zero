@@ -1,11 +1,12 @@
 # Auto check script (P0: AI self-check loop).
-# Runs four core checks in one shot, degrading gracefully when Unity is absent:
-#   0. Static check   - plain-text audit of .cs/.unity/.prefab (NO Unity needed)
-#   1. Compile check  - headless compile, grep "error CS" in the Unity log
-#   2. Crosshair rule - no-scene controller/view lifecycle contract
-#   3. Scene audit    - load scenes and verify runtime-critical references
+# Runs five core checks in one shot, degrading gracefully when Unity is absent:
+#   0. Static check    - plain-text audit of .cs/.unity/.prefab (NO Unity needed)
+#   1. Compile check   - headless compile, grep "error CS" in the Unity log
+#   2. Crosshair rule  - no-scene controller/view lifecycle contract
+#   3. Ranged aim rule - no-scene camera/muzzle trajectory contract
+#   4. Scene audit     - load scenes and verify runtime-critical references
 #
-# If Unity.exe cannot be found, checks 1 & 2 are skipped and the script still
+# If Unity.exe cannot be found, checks 1-4 are skipped and the script still
 # reports a meaningful result for check 0 (the "no Unity installed" case).
 #
 # Usage:
@@ -20,6 +21,7 @@
 # Results:
 #   %TEMP%\unity_static_audit.log    - plain-text audit result (always written)
 #   %TEMP%\unity_compile_check.log   - Unity full log (look for "error CS")
+#   %TEMP%\unity_ranged_aim_rule_audit.log - camera/muzzle trajectory contract
 #   %TEMP%\unity_scene_audit.log     - per-check [PASS]/[FAIL], ends with SCENE_AUDIT_RESULT
 #
 # NOTE: keep this file ASCII-only. PowerShell 5.1 decodes .ps1 with the ANSI
@@ -120,7 +122,7 @@ function Test-ProjectOpenedByEditor {
 }
 
 # ---------- Step 0: Static check (always runs, no Unity needed) ----------
-Write-Host '[0/4] Static check (no Unity required) ...'
+Write-Host '[0/5] Static check (no Unity required) ...'
 $staticScript = Join-Path $PSScriptRoot 'static_check.ps1'
 $staticLog = Join-Path $env:TEMP 'unity_static_audit.log'
 if (Test-Path $staticLog) { Remove-Item $staticLog -Force }
@@ -138,13 +140,14 @@ $Unity = $null
 try {
     $Unity = Get-UnityExe
 } catch {
-    Write-Host '[AutoCheck] Unity.exe not found -> compile check & scene audit skipped.'
+    Write-Host '[AutoCheck] Unity.exe not found -> Unity-based checks skipped.'
     Write-Host '           Set UNITY_PATH (or pass -UnityPath) to enable them.'
 }
 if ($Unity) { Write-Host "[AutoCheck] Unity: $Unity" }
 
 $compilePass = $null   # $null = skipped
 $crosshairPass = $null # $null = skipped
+$rangedAimPass = $null # $null = skipped
 $auditPass = $null     # $null = skipped
 $playPass = $null      # $null = skipped (only runs with -IncludePlayMode)
 $tacticsPass = $null   # $null = skipped (only runs with -IncludeTactics)
@@ -163,7 +166,7 @@ if ($Unity) {
     }
 
     # ---------- Step 1: Compile check ----------
-    Write-Host '[1/4] Compile check (takes 1-2 min) ...'
+    Write-Host '[1/5] Compile check (takes 1-2 min) ...'
     $compileLog = Join-Path $env:TEMP 'unity_compile_check.log'
     if (Test-Path $compileLog) { Remove-Item $compileLog -Force }
     $compileExit = Invoke-UnityBatchWithRetry -LogPath $compileLog
@@ -185,7 +188,7 @@ if ($Unity) {
     }
 
     # ---------- Step 2: Crosshair rule audit ----------
-    Write-Host '[2/4] Crosshair rule audit ...'
+    Write-Host '[2/5] Crosshair rule audit ...'
     $crosshairLog = Join-Path $env:TEMP 'unity_crosshair_rule_audit.log'
     $crosshairRunLog = Join-Path $env:TEMP 'unity_crosshair_rule_run.log'
     if (Test-Path $crosshairLog) { Remove-Item $crosshairLog -Force }
@@ -206,8 +209,30 @@ if ($Unity) {
         $crosshairPass = $false
     }
 
-    # ---------- Step 3: Scene audit ----------
-    Write-Host '[3/4] Scene audit ...'
+    # ---------- Step 3: Ranged aim rule audit ----------
+    Write-Host '[3/5] Ranged aim rule audit ...'
+    $rangedAimLog = Join-Path $env:TEMP 'unity_ranged_aim_rule_audit.log'
+    $rangedAimRunLog = Join-Path $env:TEMP 'unity_ranged_aim_rule_run.log'
+    if (Test-Path $rangedAimLog) { Remove-Item $rangedAimLog -Force }
+    if (Test-Path $rangedAimRunLog) { Remove-Item $rangedAimRunLog -Force }
+
+    try {
+        $null = Invoke-UnityBatch -LogPath $rangedAimRunLog -ExecuteMethod 'EditorTools.RangedAimRuleCheck.RunFromCommandLine' -NoQuit
+    } catch {
+        Write-Host "[WARN] Ranged aim rule run did not finish cleanly: $($_.Exception.Message)"
+    }
+
+    if (Test-Path $rangedAimLog) {
+        Get-Content $rangedAimLog | ForEach-Object { Write-Host ("  " + $_) }
+        $rangedAimPass = [bool](Select-String -Path $rangedAimLog -Pattern 'RANGED_AIM_RULE_AUDIT_RESULT: PASS' -Quiet)
+    } else {
+        Write-Host "[FAIL] Ranged aim rule log not generated: $rangedAimLog"
+        Write-Host "       Unity run log: $rangedAimRunLog"
+        $rangedAimPass = $false
+    }
+
+    # ---------- Step 4: Scene audit ----------
+    Write-Host '[4/5] Scene audit ...'
     $auditLog = Join-Path $env:TEMP 'unity_scene_audit.log'
     $auditRunLog = Join-Path $env:TEMP 'unity_scene_audit_run.log'
     if (Test-Path $auditLog) { Remove-Item $auditLog -Force }
@@ -224,7 +249,7 @@ if ($Unity) {
         $auditPass = $false
     }
 
-    # ---------- Step 3 (optional): PlayMode smoke ----------
+    # ---------- Optional: PlayMode smoke ----------
     # Runs the scene headless in PlayMode and samples runtime behaviour.
     # NOTE: launched WITHOUT -quit - the entry method calls EditorApplication.Exit()
     # itself once sampling is done (otherwise Unity would quit immediately).
@@ -308,6 +333,7 @@ Write-Host ''
 Write-Host ("[AutoCheck] Static  : " + $(if ($staticPass) { 'PASS' } else { 'FAIL' }))
 Write-Host ("[AutoCheck] Compile : " + $(if ($null -eq $compilePass) { 'SKIPPED' } elseif ($compilePass) { 'PASS' } else { 'FAIL' }))
 Write-Host ("[AutoCheck] Crosshair: " + $(if ($null -eq $crosshairPass) { 'SKIPPED' } elseif ($crosshairPass) { 'PASS' } else { 'FAIL' }))
+Write-Host ("[AutoCheck] RangedAim: " + $(if ($null -eq $rangedAimPass) { 'SKIPPED' } elseif ($rangedAimPass) { 'PASS' } else { 'FAIL' }))
 Write-Host ("[AutoCheck] Scene   : " + $(if ($null -eq $auditPass) { 'SKIPPED' } elseif ($auditPass) { 'PASS' } else { 'FAIL' }))
 if ($IncludePlayMode) {
     Write-Host ("[AutoCheck] PlayMode: " + $(if ($null -eq $playPass) { 'SKIPPED' } elseif ($playPass) { 'PASS' } else { 'FAIL' }))
@@ -324,6 +350,7 @@ if ($IncludePersistence) {
 $overallPass = ($staticPass) -and
                ($null -eq $compilePass -or $compilePass) -and
                ($null -eq $crosshairPass -or $crosshairPass) -and
+               ($null -eq $rangedAimPass -or $rangedAimPass) -and
                ($null -eq $auditPass -or $auditPass) -and
                ($null -eq $playPass -or $playPass) -and
                ($null -eq $tacticsPass -or $tacticsPass) -and

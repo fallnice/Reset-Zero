@@ -227,6 +227,7 @@ namespace EditorTools
             RegisterChecker("ToastView 存在", CheckToastView);
             RegisterChecker("CameraFollow 引用完整", CheckCameraFollow);
             RegisterChecker("准星 MVC 配置", CheckCrosshairMvc);
+            RegisterChecker("远程瞄准与枪口配置", CheckRangedAimConfiguration);
             RegisterChecker("角色输入与动画桥接", CheckCharacterPresentation);
             RegisterChecker("敌人 AI 组件完整", CheckEnemyAI);
             RegisterChecker("敌人掉落配置", CheckEnemyLoot);
@@ -405,8 +406,20 @@ namespace EditorTools
                         issues.Add($"{view.name}: 准星 RectTransform 必须锚定屏幕中心且 Anchored Position 为 0");
                     }
                 }
-                if (view.GetComponentInParent<Canvas>(true) == null)
+                Canvas canvas = view.GetComponentInParent<Canvas>(true);
+                if (canvas == null)
+                {
                     issues.Add($"{view.name}: 层级中缺少 Canvas");
+                }
+                else if (canvas.renderMode == RenderMode.ScreenSpaceCamera)
+                {
+                    if (canvas.worldCamera == null || canvas.worldCamera != Camera.main)
+                        issues.Add($"{view.name}: Screen Space Camera Canvas 必须使用主相机");
+                }
+                else if (canvas.renderMode != RenderMode.ScreenSpaceOverlay)
+                {
+                    issues.Add($"{view.name}: 准星 Canvas 必须使用 Screen Space Overlay 或 Screen Space Camera");
+                }
             }
 
             CharacterRoot player = FindUniqueActivePlayer(issues);
@@ -437,6 +450,101 @@ namespace EditorTools
             return issues.Count == 0
                 ? new CheckResult(true, "唯一玩家、主相机与居中准星配置一致，且准星不拦截 UI 射线")
                 : new CheckResult(false, string.Join("；", issues));
+        }
+
+        /// <summary> 校验玩家瞄准相机、武器挂点和全部远程 WeaponConfig 的枪口/阻挡层配置。 </summary>
+        private static CheckResult CheckRangedAimConfiguration()
+        {
+            var issues = new List<string>();
+            Camera mainCamera = Camera.main;
+            if (mainCamera == null)
+            {
+                issues.Add("场景缺少带 MainCamera Tag 的瞄准相机");
+            }
+            else if (mainCamera.rect != new Rect(0f, 0f, 1f, 1f))
+            {
+                issues.Add($"{mainCamera.name}: Camera.rect 必须覆盖完整 Viewport，才能与屏幕中心准星一致");
+            }
+
+            PlayerInputProvider[] inputProviders =
+                UnityEngine.Object.FindObjectsOfType<PlayerInputProvider>(true);
+            if (inputProviders.Length != 1)
+            {
+                issues.Add($"场景应有且仅有 1 个 PlayerInputProvider，当前={inputProviders.Length}");
+            }
+            else if (mainCamera != null)
+            {
+                Camera configuredCamera = GetRef(new SerializedObject(inputProviders[0]), "aimCamera") as Camera;
+                if (configuredCamera != mainCamera)
+                    issues.Add($"{inputProviders[0].name}: Aim Camera 必须显式指向主相机");
+            }
+
+            CharacterRoot player = FindUniqueActivePlayer(issues);
+            if (player != null)
+            {
+                CharacterAnimationController presentation =
+                    player.GetComponentInChildren<CharacterAnimationController>(true);
+                EquipmentController equipment = player.GetComponentInChildren<EquipmentController>(true);
+                Transform presentationAttach = presentation == null
+                    ? null
+                    : GetRef(new SerializedObject(presentation), "weaponAttachPoint") as Transform;
+                Transform equipmentAttach = equipment == null
+                    ? null
+                    : GetRef(new SerializedObject(equipment), "rightHandAttachPoint") as Transform;
+                if (presentation == null)
+                    issues.Add($"{player.name}: 缺少 CharacterAnimationController，无法缓存枪口");
+                if (presentationAttach == null && equipmentAttach == null)
+                    issues.Add($"{player.name}: 武器表现层与 EquipmentController 均未配置右手挂点");
+            }
+
+            string[] guids = AssetDatabase.FindAssets("t:WeaponConfig");
+            int rangedCount = 0;
+            for (int i = 0; i < guids.Length; i++)
+            {
+                string path = AssetDatabase.GUIDToAssetPath(guids[i]);
+                WeaponConfig weapon = AssetDatabase.LoadAssetAtPath<WeaponConfig>(path);
+                if (weapon == null || weapon.type != WeaponType.Ranged) continue;
+
+                rangedCount++;
+                ValidateRangedWeaponAsset(weapon, path, issues);
+            }
+            if (rangedCount == 0)
+                issues.Add("工程中未找到远程 WeaponConfig，无法验证枪口与弹道配置");
+
+            return issues.Count == 0
+                ? new CheckResult(true, $"瞄准相机、玩家武器挂点和 {rangedCount} 个远程武器配置有效")
+                : new CheckResult(false, string.Join("；", issues));
+        }
+
+        /// <summary> 校验单个远程武器资产的射程、层掩码、模型和枪口路径。 </summary>
+        private static void ValidateRangedWeaponAsset(
+            WeaponConfig weapon,
+            string assetPath,
+            List<string> issues)
+        {
+            string label = string.IsNullOrEmpty(assetPath) ? weapon.name : assetPath;
+            if (weapon.range <= 0f)
+                issues.Add($"{label}: range 必须 > 0");
+            if (weapon.hitMask.value == 0)
+                issues.Add($"{label}: hitMask 为空");
+            if (weapon.obstructionMask.value == 0)
+                issues.Add($"{label}: obstructionMask 为空，墙体不会阻挡弹道");
+            if (weapon.muzzleClearanceRadius <= 0f)
+                issues.Add($"{label}: muzzleClearanceRadius 必须 > 0，否则枪口穿墙时仍会开火");
+            if (weapon.fallbackMuzzleHeight <= 0f)
+                issues.Add($"{label}: fallbackMuzzleHeight 必须 > 0，确保缺失枪口时不会从角色脚底起射");
+            if (weapon.modelPrefab == null)
+            {
+                issues.Add($"{label}: modelPrefab 未配置，无法提供真实枪口");
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(weapon.muzzleNodePath))
+            {
+                issues.Add($"{label}: muzzleNodePath 为空");
+                return;
+            }
+            if (weapon.modelPrefab.transform.Find(weapon.muzzleNodePath) == null)
+                issues.Add($"{label}: 模型中找不到枪口路径 {weapon.muzzleNodePath}");
         }
 
         /// <summary> 查找唯一启用的玩家角色；编辑模式按序列化身份判定，避免依赖未执行的 Awake。 </summary>

@@ -118,7 +118,10 @@ namespace Role
 
             // 由根节点显式注入依赖，避免子控制器 Awake 顺序不确定
             if (equipmentCtrl != null)
+            {
                 equipmentCtrl.Init(this, coordinator);
+                equipmentCtrl.SetAttackOriginProvider(_animationController);
+            }
 
             // 动画桥依赖已解析的 EquipmentController，必须在上述注入完成后初始化。
             EnsureAnimatorEventRelay();
@@ -512,14 +515,28 @@ namespace Role
         /// </summary>
         public bool IsUiInputBlocked => _uiModalOpen;
 
-        /// <summary> 当前瞄准方向（世界空间，已归一化）；无输入时回退角色朝向 </summary>
+        /// <summary> 返回攻击提交时应锁定的准星射线；玩家优先使用相机 Viewport 中心，AI 回退注视方向。 </summary>
+        public Ray GetAimRay()
+        {
+            if (inputProvider is IAimRayProvider aimRayProvider
+                && aimRayProvider.TryGetAimRay(out Ray aimRay)
+                && aimRay.direction.sqrMagnitude > 0.0001f)
+            {
+                return new Ray(aimRay.origin, aimRay.direction.normalized);
+            }
+
+            Vector3 direction = GetAimDirection();
+            return new Ray(transform.position, direction);
+        }
+
+        /// <summary> 当前瞄准方向（世界空间，已归一化）；无输入时回退角色朝向。 </summary>
         public Vector3 GetAimDirection()
         {
             if (inputProvider != null)
             {
-                Vector3 dir = inputProvider.LookDirection;
-                if (dir.sqrMagnitude > 0.0001f)
-                    return dir.normalized;
+                Vector3 direction = inputProvider.LookDirection;
+                if (direction.sqrMagnitude > 0.0001f)
+                    return direction.normalized;
             }
             return transform.forward;
         }

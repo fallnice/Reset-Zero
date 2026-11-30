@@ -29,7 +29,7 @@ namespace Role.Controllers
     /// 整体替换 runtimeAnimatorController 会重置状态机，按住/松开瞄准键时会把攻击、受击动画打断。
     /// </summary>
     [DefaultExecutionOrder(50)]
-    public class CharacterAnimationController : MonoBehaviour, IUpperBodyAnimationSink
+    public class CharacterAnimationController : MonoBehaviour, IUpperBodyAnimationSink, IAttackOriginProvider
     {
         [Header("动画")]
         [SerializeField] private Animator animator;           // 留空则取 CharacterRoot.Animator
@@ -73,6 +73,10 @@ namespace Role.Controllers
         private EquipmentController _equipment;
         private HealthController _health;
         private GameObject _weaponModel;
+        private Transform _weaponMuzzle;
+        private WeaponConfig _weaponModelWeapon;
+        private readonly System.Collections.Generic.HashSet<int> _warnedMissingMuzzleWeaponIds =
+            new System.Collections.Generic.HashSet<int>();
         private bool _isSubscribed;
         private bool _started;
 
@@ -467,21 +471,69 @@ namespace Role.Controllers
 
         private void RefreshWeaponModel(WeaponConfig weapon)
         {
+            // Destroy 到帧末才真正销毁，必须先清掉旧枪口缓存，避免换枪瞬间仍从旧模型发射。
+            _weaponMuzzle = null;
+            _weaponModelWeapon = null;
             if (_weaponModel != null)
             {
                 Destroy(_weaponModel);
                 _weaponModel = null;
             }
 
-            // 未配置模型或挂点时静默跳过：逻辑层仍可正常攻击
-            if (weapon == null || weapon.modelPrefab == null || weaponAttachPoint == null) return;
+            // 未配置模型或挂点时逻辑层仍可通过角色高度回退完成攻击。
+            if (weapon == null || weapon.modelPrefab == null || weaponAttachPoint == null)
+            {
+                WarnMissingMuzzleOnce(weapon);
+                return;
+            }
 
             _weaponModel = Instantiate(weapon.modelPrefab, weaponAttachPoint);
 
-            // 只归零位置，旋转与缩放保留预制体自身的设定：武器模型是靠节点自己的旋转摆正的
-            // （Weapon_Rifle 根节点是 identity，Weapon_Katana_mini_R 根节点带 180° 翻转），
-            // 强行清成 identity 会让刀躺倒/反手。
+            // 只归零位置，旋转与缩放保留预制体自身设定，避免刀模型被强制摆成错误姿态。
             _weaponModel.transform.localPosition = Vector3.zero;
+            _weaponModelWeapon = weapon;
+
+            if (weapon.type != WeaponType.Ranged) return;
+            if (!string.IsNullOrWhiteSpace(weapon.muzzleNodePath))
+                _weaponMuzzle = _weaponModel.transform.Find(weapon.muzzleNodePath);
+            if (_weaponMuzzle == null)
+                WarnMissingMuzzleOnce(weapon);
+        }
+
+        /// <summary> 返回当前武器缓存的枪口；缺失时回退武器挂点，不在攻击热路径查找节点。 </summary>
+        public bool TryGetAttackOrigin(WeaponConfig weapon, out Vector3 origin)
+        {
+            if (weapon != null && weapon == _weaponModelWeapon && _weaponMuzzle != null)
+            {
+                origin = _weaponMuzzle.position;
+                return true;
+            }
+
+            Transform fallback = weaponAttachPoint;
+            if (fallback == null && _equipment != null)
+                fallback = _equipment.RightHandAttachPoint;
+            if (fallback != null)
+            {
+                origin = fallback.position;
+                WarnMissingMuzzleOnce(weapon);
+                return true;
+            }
+
+            origin = default;
+            WarnMissingMuzzleOnce(weapon);
+            return false;
+        }
+
+        /// <summary> 每把远程武器每次运行只警告一次枪口配置缺失，避免连续射击刷屏。 </summary>
+        private void WarnMissingMuzzleOnce(WeaponConfig weapon)
+        {
+            if (weapon == null || weapon.type != WeaponType.Ranged) return;
+            if (!_warnedMissingMuzzleWeaponIds.Add(weapon.GetInstanceID())) return;
+
+            Debug.LogWarning(
+                "[CharacterAnimationController] 远程武器缺少模型、挂点或枪口路径，将回退到可用挂点/角色高度："
+                + weapon.name,
+                this);
         }
 
         // ===== IUpperBodyAnimationSink =====

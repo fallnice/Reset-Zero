@@ -7,6 +7,13 @@ namespace Role.Core
     /// <summary> AI 输入源标记；用于角色身份容错，不增加额外输入成员 </summary>
     public interface IAIInputProvider : IInputProvider { }
 
+    /// <summary> 可选瞄准射线接口；玩家用屏幕中心射线，AI 未实现时由角色朝向回退。 </summary>
+    public interface IAimRayProvider
+    {
+        /// <summary> 尝试返回当前世界空间瞄准射线。 </summary>
+        bool TryGetAimRay(out UnityEngine.Ray aimRay);
+    }
+
     /// <summary> 可选攻击时序接口；允许 AI 请求带前摇且支持 Animation Event 命中帧的攻击 </summary>
     public interface IAttackTimingProvider
     {

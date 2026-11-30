@@ -8,8 +8,13 @@ namespace Role.Input
     /// 玩家输入提供者——实现生成的 IPlayerActions，桥接到 IInputProvider
     /// 挂载在角色 GameObject 上
     /// </summary>
-    public class PlayerInputProvider : MonoBehaviour, IInputProvider, IUiInputProvider, PlayerInputActions.IPlayerActions
+    public class PlayerInputProvider : MonoBehaviour, IInputProvider, IUiInputProvider, IAimRayProvider,
+        PlayerInputActions.IPlayerActions
     {
+        [Header("瞄准")]
+        [Tooltip("准星对应的相机；留空时在 Start 延迟缓存 MainCamera")]
+        [SerializeField] private Camera aimCamera;
+
         // ===== 输入缓存（由 InputAction 回调更新）=====
 
         private Vector2 _moveInput;
@@ -32,6 +37,7 @@ namespace Role.Input
 
         // ===== 生成的 Input Action 实例 =====
         private PlayerInputActions _inputActions;
+        private bool _aimCameraMissingWarned;
 
         // ===== IInputProvider 实现 =====
 
@@ -39,12 +45,12 @@ namespace Role.Input
         {
             get
             {
-                var cam = Camera.main;
-                if (cam == null)
+                Camera camera = ResolveAimCamera();
+                if (camera == null)
                     return new Vector3(_moveInput.x, 0, _moveInput.y).normalized;
 
-                Vector3 forward = Vector3.ProjectOnPlane(cam.transform.forward, Vector3.up).normalized;
-                Vector3 right   = Vector3.ProjectOnPlane(cam.transform.right,   Vector3.up).normalized;
+                Vector3 forward = Vector3.ProjectOnPlane(camera.transform.forward, Vector3.up).normalized;
+                Vector3 right = Vector3.ProjectOnPlane(camera.transform.right, Vector3.up).normalized;
                 return (forward * _moveInput.y + right * _moveInput.x).normalized;
             }
         }
@@ -53,10 +59,22 @@ namespace Role.Input
         {
             get
             {
-                var cam = Camera.main;
-                if (cam == null) return Vector3.forward;
-                return cam.transform.forward;
+                return TryGetAimRay(out Ray aimRay) ? aimRay.direction : transform.forward;
             }
+        }
+
+        /// <summary> 返回相机 Viewport 中心对应的世界射线，作为准星和弹道的唯一瞄准权威。 </summary>
+        public bool TryGetAimRay(out Ray aimRay)
+        {
+            Camera camera = ResolveAimCamera();
+            if (camera == null)
+            {
+                aimRay = default;
+                return false;
+            }
+
+            aimRay = camera.ViewportPointToRay(new Vector3(0.5f, 0.5f, 0f));
+            return true;
         }
 
         public Vector2 LookDelta => _lookInput;
@@ -103,6 +121,25 @@ namespace Role.Input
         private void Awake()
         {
             _inputActions = new PlayerInputActions();
+        }
+
+        private void Start()
+        {
+            ResolveAimCamera();
+        }
+
+        /// <summary> 延迟缓存瞄准相机；不同对象 Awake 顺序不保证，因此不在 Awake 获取外部依赖。 </summary>
+        private Camera ResolveAimCamera()
+        {
+            if (aimCamera != null) return aimCamera;
+
+            aimCamera = Camera.main;
+            if (aimCamera == null && !_aimCameraMissingWarned)
+            {
+                _aimCameraMissingWarned = true;
+                Debug.LogWarning("[PlayerInputProvider] 未配置 Aim Camera 且场景缺少 MainCamera，准星射线不可用", this);
+            }
+            return aimCamera;
         }
 
         private void OnEnable()

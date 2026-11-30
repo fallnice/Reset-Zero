@@ -63,7 +63,8 @@ namespace Role.Controllers
         private WeaponConfig _pendingAttackWeapon;
         private IWeaponBehavior _pendingAttackBehavior;
         private float _pendingAttackMultiplier;
-        private Vector3 _pendingAimDirection;
+        private Ray _pendingAimRay;
+        private IAttackOriginProvider _attackOriginProvider;
 
         // 换装分两段：Put（收旧武器，此时动画集还没换）→ 落位 → Take（掏新武器）。
         // 只用一个计时器 + 一个阶段标志，不给两段各维护一份状态。
@@ -124,6 +125,12 @@ namespace Role.Controllers
                 Debug.LogWarning("[EquipmentController] CharacterRoot 为空，攻击功能不可用", this);
             if (_coordinator == null)
                 Debug.LogWarning("[EquipmentController] CharacterStateCoordinator 为空，攻击功能不可用", this);
+        }
+
+        /// <summary> 注入当前武器模型的攻击起点提供者；为空时远程武器回退角色高度。 </summary>
+        public void SetAttackOriginProvider(IAttackOriginProvider attackOriginProvider)
+        {
+            _attackOriginProvider = attackOriginProvider;
         }
 
         private void Update()
@@ -447,7 +454,7 @@ namespace Role.Controllers
             _pendingAttackWeapon = _currentWeapon;
             _pendingAttackBehavior = _currentBehavior;
             _pendingAttackMultiplier = _character.Context.CombatStats.attackMultiplier;
-            _pendingAimDirection = _character.GetAimDirection();
+            _pendingAimRay = _character.GetAimRay();
             _nextAttackAllowedTimes[index] = Time.time + CurrentAttackInterval;
 
             // AttackCommitted 表示攻击动作已被接受，动画、听觉和瞄准表现应在前摇开始时立即响应。
@@ -473,13 +480,27 @@ namespace Role.Controllers
             IWeaponBehavior behavior = _pendingAttackBehavior;
             WeaponConfig weapon = _pendingAttackWeapon;
             float multiplier = _pendingAttackMultiplier;
-            Vector3 aimDirection = _pendingAimDirection;
+            Ray aimRay = _pendingAimRay;
             ClearPendingAttack();
 
             if (_character == null || behavior == null || weapon == null) return false;
             if (_coordinator != null && !_coordinator.CanAttack) return false;
 
-            behavior.Attack(_character.transform, weapon, multiplier, aimDirection);
+            Vector3 attackOrigin = _character.transform.position
+                + Vector3.up * Mathf.Max(0f, weapon.fallbackMuzzleHeight);
+            if (_attackOriginProvider != null
+                && _attackOriginProvider.TryGetAttackOrigin(weapon, out Vector3 providedOrigin))
+            {
+                attackOrigin = providedOrigin;
+            }
+
+            var context = new WeaponAttackContext(
+                _character.transform,
+                weapon,
+                multiplier,
+                aimRay,
+                attackOrigin);
+            behavior.Attack(in context);
             return true;
         }
 
@@ -497,7 +518,7 @@ namespace Role.Controllers
             _pendingAttackWeapon = null;
             _pendingAttackBehavior = null;
             _pendingAttackMultiplier = 0f;
-            _pendingAimDirection = Vector3.zero;
+            _pendingAimRay = default;
         }
 
         /// <summary> 计算当前武器的实际攻击间隔；近战攻速倍率越高，间隔越短 </summary>
