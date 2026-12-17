@@ -227,6 +227,7 @@ namespace EditorTools
             RegisterChecker("ToastView 存在", CheckToastView);
             RegisterChecker("CameraFollow 引用完整", CheckCameraFollow);
             RegisterChecker("准星 MVC 配置", CheckCrosshairMvc);
+            RegisterChecker("武器多插槽配置", CheckWeaponSocketConfiguration);
             RegisterChecker("远程瞄准与枪口配置", CheckRangedAimConfiguration);
             RegisterChecker("角色输入与动画桥接", CheckCharacterPresentation);
             RegisterChecker("敌人 AI 组件完整", CheckEnemyAI);
@@ -452,6 +453,75 @@ namespace EditorTools
                 : new CheckResult(false, string.Join("；", issues));
         }
 
+        /// <summary> 校验玩家右手/左手/背挂/左右腰五个插槽引用与近战双刀模型引用配置。 </summary>
+        private static CheckResult CheckWeaponSocketConfiguration()
+        {
+            var issues = new List<string>();
+            CharacterRoot player = FindUniqueActivePlayer(issues);
+            if (player == null)
+                return new CheckResult(false, string.Join("；", issues));
+
+            CharacterAnimationController presentation =
+                player.GetComponentInChildren<CharacterAnimationController>(true);
+            EquipmentController equipment =
+                player.GetComponentInChildren<EquipmentController>(true);
+            if (presentation == null)
+            {
+                issues.Add($"{player.name}: 缺少 CharacterAnimationController，无法接管武器插槽");
+                return new CheckResult(false, string.Join("；", issues));
+            }
+
+            SerializedObject so = new SerializedObject(presentation);
+            Transform rightHand = GetRef(so, "rightHandAttachPoint") as Transform;
+            Transform leftHand = GetRef(so, "leftHandAttachPoint") as Transform;
+            Transform back = GetRef(so, "backAttachPoint") as Transform;
+            Transform waistRight = GetRef(so, "waistRightAttachPoint") as Transform;
+            Transform waistLeft = GetRef(so, "waistLeftAttachPoint") as Transform;
+            Transform knifeRight = GetRef(so, "meleeKnifeRight") as Transform;
+            Transform knifeLeft = GetRef(so, "meleeKnifeLeft") as Transform;
+            Transform equipmentHand = equipment == null
+                ? null
+                : GetRef(new SerializedObject(equipment), "rightHandAttachPoint") as Transform;
+
+            if (rightHand == null)
+                issues.Add($"{player.name}: 表现层未配置右手插槽");
+            if (leftHand == null)
+                issues.Add($"{player.name}: 表现层未配置左手插槽");
+            if (back == null)
+                issues.Add($"{player.name}: 表现层未配置背挂插槽");
+            if (waistRight == null)
+                issues.Add($"{player.name}: 表现层未配置右腰插槽");
+            if (waistLeft == null)
+                issues.Add($"{player.name}: 表现层未配置左腰插槽");
+            // add_weapon_r/l 会被近战动画驱动，枪械动画集不驱动它们，切枪后刀会留在最后一帧的手部位置
+            if (waistRight != null && waistRight.name.StartsWith("add_weapon"))
+                issues.Add($"{player.name}: 右腰插槽不能指向动画驱动节点 {waistRight.name}，应使用静态插槽 Waist_R_Socket");
+            if (waistLeft != null && waistLeft.name.StartsWith("add_weapon"))
+                issues.Add($"{player.name}: 左腰插槽不能指向动画驱动节点 {waistLeft.name}，应使用静态插槽 Waist_L_Socket");
+            if (knifeRight == null)
+                issues.Add($"{player.name}: 表现层未配置右刀模型引用");
+            if (knifeLeft == null)
+                issues.Add($"{player.name}: 表现层未配置左刀模型引用");
+            if (rightHand != null && equipmentHand != null && rightHand != equipmentHand)
+                issues.Add($"{player.name}: 表现层右手插槽与 EquipmentController 右手挂点不一致");
+
+            // 五个插槽必须两两不同，避免刀/枪共用落点互相覆盖
+            Transform[] sockets = { rightHand, leftHand, back, waistRight, waistLeft };
+            string[] socketNames = { "右手", "左手", "背挂", "右腰", "左腰" };
+            for (int i = 0; i < sockets.Length; i++)
+            {
+                for (int j = i + 1; j < sockets.Length; j++)
+                {
+                    if (sockets[i] != null && sockets[i] == sockets[j])
+                        issues.Add($"{player.name}: {socketNames[i]}插槽与{socketNames[j]}插槽不能指向同一物体");
+                }
+            }
+
+            return issues.Count == 0
+                ? new CheckResult(true, "玩家右手/左手/背挂/左右腰插槽与双刀模型引用配置有效")
+                : new CheckResult(false, string.Join("；", issues));
+        }
+
         /// <summary> 校验玩家瞄准相机、武器挂点和全部远程 WeaponConfig 的枪口/阻挡层配置。 </summary>
         private static CheckResult CheckRangedAimConfiguration()
         {
@@ -487,7 +557,7 @@ namespace EditorTools
                 EquipmentController equipment = player.GetComponentInChildren<EquipmentController>(true);
                 Transform presentationAttach = presentation == null
                     ? null
-                    : GetRef(new SerializedObject(presentation), "weaponAttachPoint") as Transform;
+                    : GetRef(new SerializedObject(presentation), "rightHandAttachPoint") as Transform;
                 Transform equipmentAttach = equipment == null
                     ? null
                     : GetRef(new SerializedObject(equipment), "rightHandAttachPoint") as Transform;

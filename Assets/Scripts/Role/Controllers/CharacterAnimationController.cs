@@ -2,6 +2,7 @@ using Combat;
 using Role.Core;
 using Role.StateMachine;
 using UnityEngine;
+using UnityEngine.Animations;
 
 namespace Role.Controllers
 {
@@ -11,6 +12,15 @@ namespace Role.Controllers
     /// 设计意图：玩法逻辑（装备切换、攻击冷却、伤害结算）与表现完全解耦。
     /// 本组件只做「事件/语义 → Animator 参数」的映射，不含任何玩法判断；
     /// 缺失动画或 Animator 时逻辑层照常运行（所有调用均判空）。
+    ///
+    /// 武器模型采用「常驻、不销毁」策略：
+    ///   - 近战双刀（Weapon_Katana_mini_R/L）是角色自带的常驻模型，切枪时收进左右腰侧的静态挂点
+    ///     （Waist_R_Socket / Waist_L_Socket，位于 root 下，姿态取 TK_Put 收刀末帧的 add_weapon_r/l），
+    ///     切回近战时移回左右手，全程不销毁、不关闭。
+    ///     注意：不能把 add_weapon_r/l 当收纳点——那两个节点会被近战动画驱动，枪械动画集不驱动它们，
+    ///     切枪后会停在近战动画最后一帧的位置；T 字绑定姿态也不是收刀后的腰侧姿态。
+    ///   - 枪械是懒加载的唯一常驻实例，切近战时收进背部（Put_Socket_Rifle），切回远程时移到右手，
+    ///     丢弃时才真正销毁。
     ///
     /// 上半身语义由 UpperBodyStateMachine 驱动：本组件实现 IUpperBodyAnimationSink，
     /// 被 CharacterRoot.Awake 通过 GetComponentInChildren 自动发现并注入。
@@ -31,6 +41,16 @@ namespace Role.Controllers
     [DefaultExecutionOrder(50)]
     public class CharacterAnimationController : MonoBehaviour, IUpperBodyAnimationSink, IAttackOriginProvider
     {
+        /// <summary> 武器模型插槽：双刀有左右手/左右腰四个落点，枪只有右手/背两个落点。 </summary>
+        public enum WeaponModelSocket
+        {
+            RightHand,   // 右手（枪 / 右刀）
+            LeftHand,    // 左手（左刀）
+            Back,        // 背挂（枪收纳）
+            WaistRight,  // 右腰（右刀收纳）
+            WaistLeft    // 左腰（左刀收纳）
+        }
+
         [Header("动画")]
         [SerializeField] private Animator animator;           // 留空则取 CharacterRoot.Animator
 
@@ -39,8 +59,23 @@ namespace Role.Controllers
         [SerializeField] private RuntimeAnimatorController meleeController;  // 近战：1D Blend Tree（Speed）
         [SerializeField] private RuntimeAnimatorController rangedController; // 枪械：2D 八方向（MoveX/MoveY）
 
-        [Header("武器挂载")]
-        [SerializeField] private Transform weaponAttachPoint; // 留空则用 EquipmentController 的右手挂点
+        [Header("武器挂点")]
+        [Tooltip("右手挂点（Hand_R_Socket），枪与右刀共用；留空则用 EquipmentController 的右手挂点")]
+        [SerializeField] private Transform rightHandAttachPoint;
+        [Tooltip("左手挂点（Hand_L_Socket），左刀持刀用")]
+        [SerializeField] private Transform leftHandAttachPoint;
+        [Tooltip("背挂点（Put_Socket_Rifle），枪收纳用")]
+        [SerializeField] private Transform backAttachPoint;
+        [Tooltip("右腰挂点（静态节点 Waist_R_Socket，不要用动画驱动的 add_weapon_r），右刀收纳用")]
+        [SerializeField] private Transform waistRightAttachPoint;
+        [Tooltip("左腰挂点（静态节点 Waist_L_Socket，不要用动画驱动的 add_weapon_l），左刀收纳用")]
+        [SerializeField] private Transform waistLeftAttachPoint;
+
+        [Header("近战双刀（角色自带，常驻不销毁）")]
+        [Tooltip("右刀模型（Weapon_Katana_mini_R），常驻，切枪时收进右腰")]
+        [SerializeField] private Transform meleeKnifeRight;
+        [Tooltip("左刀模型（Weapon_Katana_mini_L），常驻，切枪时收进左腰")]
+        [SerializeField] private Transform meleeKnifeLeft;
 
         // Animator 参数名哈希（避免每帧字符串查找）
         private static readonly int HashAttack = Animator.StringToHash("Attack");
@@ -72,13 +107,46 @@ namespace Role.Controllers
         private CharacterRoot _character;
         private EquipmentController _equipment;
         private HealthController _health;
-        private GameObject _weaponModel;
-        private Transform _weaponMuzzle;
-        private WeaponConfig _weaponModelWeapon;
+
+        // 枪械：远程武器的唯一常驻实例（懒加载，丢弃时才销毁）
+        private GameObject _rangedModel;
+        private WeaponConfig _rangedWeapon;
+        private Transform _rangedMuzzle;
+        private Quaternion _rangedModelLocalRotation = Quaternion.identity;
+        private Vector3 _rangedModelLocalScale = Vector3.one;
+        private WeaponModelSocket _rangedSocket = WeaponModelSocket.RightHand;
+
+        // 双刀：角色自带常驻模型，当前是否在手上；以及各自 Prefab 自带的局部旋转/缩放
+        private bool _knivesInHands = true;
+        private Quaternion _knifeRightLocalRotation = Quaternion.identity;
+        private Vector3 _knifeRightLocalScale = Vector3.one;
+        private Quaternion _knifeLeftLocalRotation = Quaternion.identity;
+        private Vector3 _knifeLeftLocalScale = Vector3.one;
+
         private readonly System.Collections.Generic.HashSet<int> _warnedMissingMuzzleWeaponIds =
             new System.Collections.Generic.HashSet<int>();
+        private readonly System.Collections.Generic.HashSet<int> _warnedMissingSocketIds =
+            new System.Collections.Generic.HashSet<int>();
+        private bool _isUnequipInProgress;
+        private bool _ignoreStorageSocketCommands;
+        private bool _isDeadPresentation;
         private bool _isSubscribed;
         private bool _started;
+
+        /// <summary> 远程武器（枪）的常驻模型实例；未装备过枪时为 null。供场景诊断与自动验收查询。 </summary>
+        public GameObject RangedModel => _rangedModel;
+
+        /// <summary> 枪当前实际所在插槽；缺右挂点时回退为右手。 </summary>
+        public WeaponModelSocket RangedModelSocket => _rangedSocket;
+
+        /// <summary> 右刀模型引用（角色自带，常驻）。 </summary>
+        public Transform MeleeKnifeRight => meleeKnifeRight;
+
+        /// <summary> 左刀模型引用（角色自带，常驻）。 </summary>
+        public Transform MeleeKnifeLeft => meleeKnifeLeft;
+
+        /// <summary> 双刀当前是否在手上（false = 已收进腰侧）。 </summary>
+        public bool KnivesInHands => _knivesInHands;
 
         // 当前 Animator Controller 的参数能力；仅在 controller 变化时扫描一次，热路径只读 bool。
         private bool _hasAttackParameter;
@@ -95,6 +163,22 @@ namespace Role.Controllers
             _character = GetComponentInParent<CharacterRoot>();
             if (animator == null)
                 animator = GetComponent<Animator>();
+            CacheKnifeTransforms();
+        }
+
+        /// <summary> 缓存双刀 Prefab 自带的局部旋转与缩放；重挂后据此恢复，插槽朝向负责姿态差异。 </summary>
+        private void CacheKnifeTransforms()
+        {
+            if (meleeKnifeRight != null)
+            {
+                _knifeRightLocalRotation = meleeKnifeRight.localRotation;
+                _knifeRightLocalScale = meleeKnifeRight.localScale;
+            }
+            if (meleeKnifeLeft != null)
+            {
+                _knifeLeftLocalRotation = meleeKnifeLeft.localRotation;
+                _knifeLeftLocalScale = meleeKnifeLeft.localScale;
+            }
         }
 
         // 依赖在 Start 获取：确保所有 Awake 完成（EquipmentController.Init 由 CharacterRoot.Awake 调用），
@@ -107,8 +191,8 @@ namespace Role.Controllers
             _health = _character.Health;
 
             if (animator == null) animator = _character.Animator;
-            if (weaponAttachPoint == null && _equipment != null)
-                weaponAttachPoint = _equipment.RightHandAttachPoint;
+            if (rightHandAttachPoint == null && _equipment != null)
+                rightHandAttachPoint = _equipment.RightHandAttachPoint;
 
             RefreshAnimatorParameterCapabilities();
 
@@ -184,6 +268,8 @@ namespace Role.Controllers
                 _equipment.WeaponEquipped += HandleWeaponEquipped;
                 _equipment.AttackCommitted += HandleAttackCommitted;
                 _equipment.UnequipStarted += HandleUnequipStarted;
+                _equipment.UnequipCancelled += HandleUnequipCancelled;
+                _equipment.WeaponDropped += HandleWeaponDropped;
             }
             if (_health != null)
             {
@@ -203,6 +289,8 @@ namespace Role.Controllers
                 _equipment.WeaponEquipped -= HandleWeaponEquipped;
                 _equipment.AttackCommitted -= HandleAttackCommitted;
                 _equipment.UnequipStarted -= HandleUnequipStarted;
+                _equipment.UnequipCancelled -= HandleUnequipCancelled;
+                _equipment.WeaponDropped -= HandleWeaponDropped;
             }
             if (_health != null)
             {
@@ -217,8 +305,11 @@ namespace Role.Controllers
         private void SynchronizePresentationState()
         {
             WeaponConfig weapon = _equipment != null ? _equipment.CurrentWeapon : null;
+            _isUnequipInProgress = false;
+            _ignoreStorageSocketCommands = false;
+            _isDeadPresentation = _health != null && _health.IsDead;
             ApplyAnimationSet(weapon);
-            RefreshWeaponModel(weapon);
+            ApplyFinalWeaponPose(weapon);
             SynchronizeLocomotionState();
             WriteAimParameter();
             if (_health != null)
@@ -254,19 +345,58 @@ namespace Role.Controllers
         private void HandleUnequipStarted(WeaponConfig oldWeapon)
         {
             if (oldWeapon == null || _equipment == null) return;
+            _isUnequipInProgress = true;
+            _ignoreStorageSocketCommands = false;
             PlayEquipAnimation(HashPutWeapon, PutClipKeyword, _equipment.PutDuration);
         }
 
-        /// <summary>武器切换完成：切换动画集 + 刷新手持模型 + 播换装第二段（掏出新武器）</summary>
+        /// <summary> 收起流程被取消时立即恢复当前武器到正确姿态，并忽略旧 Put 剪辑迟到的收纳事件。 </summary>
+        private void HandleUnequipCancelled(WeaponConfig oldWeapon)
+        {
+            if (oldWeapon == null) return;
+            _isUnequipInProgress = false;
+            _ignoreStorageSocketCommands = true;
+            if (_isDeadPresentation) return;
+            // 取消时被收起的武器仍是当前武器（逻辑层此时尚未切换），直接用它恢复姿态即可。
+            ApplyFinalWeaponPose(oldWeapon);
+        }
+
+        /// <summary>
+        /// 武器切换完成：切换动画集 + 把所有武器模型放到最终正确姿态 + 播换装第二段（掏出新武器）。
+        /// 双刀/枪均为常驻模型，此处只重挂插槽、不销毁。
+        /// </summary>
         private void HandleWeaponEquipped(WeaponConfig oldWeapon, WeaponConfig newWeapon)
         {
+            // 正常 Put→Take 时，枪从背挂点开始「掏出」（take 动画再把枪拉到手上）；
+            // 首次装备、丢弃接替等硬切则直接在右手生成。
+            bool wasUnequipping = _isUnequipInProgress;
+            _isUnequipInProgress = false;
+            _ignoreStorageSocketCommands = false;
             ApplyAnimationSet(newWeapon);
-            RefreshWeaponModel(newWeapon);
+
+            if (newWeapon != null && newWeapon.type == WeaponType.Ranged)
+            {
+                EnsureRangedModel(newWeapon);
+                ApplyRangedSocket(wasUnequipping ? WeaponModelSocket.Back : WeaponModelSocket.RightHand);
+                ApplyKnifeSocket(false);
+            }
+            else
+            {
+                ApplyKnifeSocket(true);
+                ApplyRangedSocket(WeaponModelSocket.Back);
+            }
 
             // 必须在 ApplyAnimationSet 之后触发：换 runtimeAnimatorController 会重置 Animator 参数，
             // 先设的 Trigger 会被清掉。空手（三槽全空）时没有武器可掏，直接跳过。
             if (newWeapon != null && _equipment != null && _equipment.TakeDuration > 0f)
                 PlayEquipAnimation(HashTakeWeapon, TakeClipKeyword, _equipment.TakeDuration);
+        }
+
+        /// <summary> 丢弃武器：枪被丢弃时销毁其常驻模型（与切换不同，丢弃不再保留）；近战双刀是角色自带，不受影响。 </summary>
+        private void HandleWeaponDropped(WeaponConfig dropped)
+        {
+            if (dropped == null || dropped.type != WeaponType.Ranged || dropped != _rangedWeapon) return;
+            DestroyRangedModel();
         }
 
         // ===== 换装动画 =====
@@ -437,6 +567,11 @@ namespace Role.Controllers
         private void HandleDied()
         {
             _isLeftHandIkRequested = false;
+            _isDeadPresentation = true;
+            _isUnequipInProgress = false;
+            // 死亡统一收纳：双刀收腰、枪收背，常驻模型都不销毁。
+            ApplyKnifeSocket(false);
+            ApplyRangedSocket(WeaponModelSocket.Back);
             if (animator == null || !_hasDieParameter) return;
 
             if (_hasHitParameter) animator.ResetTrigger(HashHit);
@@ -457,6 +592,10 @@ namespace Role.Controllers
         private void RestoreAliveAnimatorState()
         {
             _isLeftHandIkRequested = false;
+            _isDeadPresentation = false;
+            _isUnequipInProgress = false;
+            _ignoreStorageSocketCommands = false;
+            ApplyFinalWeaponPose(_equipment != null ? _equipment.CurrentWeapon : null);
             if (animator == null) return;
 
             // 复活/重新启用是低频显式操作，允许 Rebind 清理死亡状态与残留 Trigger。
@@ -467,49 +606,192 @@ namespace Role.Controllers
             WriteAimParameter();
         }
 
-        // ===== 武器模型 =====
+        // ===== 武器模型（常驻，不销毁）=====
 
-        private void RefreshWeaponModel(WeaponConfig weapon)
+        /// <summary> 把所有武器模型摆到与当前装备武器一致的最终姿态；双刀与枪只重挂插槽，不销毁。 </summary>
+        private void ApplyFinalWeaponPose(WeaponConfig weapon)
         {
-            // Destroy 到帧末才真正销毁，必须先清掉旧枪口缓存，避免换枪瞬间仍从旧模型发射。
-            _weaponMuzzle = null;
-            _weaponModelWeapon = null;
-            if (_weaponModel != null)
+            if (weapon != null && weapon.type == WeaponType.Ranged)
             {
-                Destroy(_weaponModel);
-                _weaponModel = null;
+                EnsureRangedModel(weapon);
+                ApplyRangedSocket(WeaponModelSocket.RightHand);
+                ApplyKnifeSocket(false);
             }
+            else
+            {
+                ApplyKnifeSocket(true);
+                ApplyRangedSocket(WeaponModelSocket.Back);
+            }
+        }
 
-            // 未配置模型或挂点时逻辑层仍可通过角色高度回退完成攻击。
-            if (weapon == null || weapon.modelPrefab == null || weaponAttachPoint == null)
+        /// <summary> 懒加载枪械唯一常驻实例；已生成或未配置模型/挂点时安全跳过。 </summary>
+        private void EnsureRangedModel(WeaponConfig weapon)
+        {
+            if (_rangedModel != null) return;
+            if (weapon == null || weapon.modelPrefab == null)
             {
                 WarnMissingMuzzleOnce(weapon);
                 return;
             }
 
-            _weaponModel = Instantiate(weapon.modelPrefab, weaponAttachPoint);
+            _rangedModel = Instantiate(weapon.modelPrefab);
+            Transform modelTransform = _rangedModel.transform;
+            _rangedModelLocalRotation = modelTransform.localRotation;
+            _rangedModelLocalScale = modelTransform.localScale;
+            DisableLegacyParentConstraints(_rangedModel);
+            _rangedWeapon = weapon;
+            CacheRangedMuzzle(weapon);
+        }
 
-            // 只归零位置，旋转与缩放保留预制体自身设定，避免刀模型被强制摆成错误姿态。
-            _weaponModel.transform.localPosition = Vector3.zero;
-            _weaponModelWeapon = weapon;
+        /// <summary> 销毁枪械常驻实例；仅在丢弃远程武器时调用（切换不销毁）。 </summary>
+        private void DestroyRangedModel()
+        {
+            GameObject oldModel = _rangedModel;
+            _rangedModel = null;
+            _rangedMuzzle = null;
+            _rangedWeapon = null;
+            _rangedSocket = WeaponModelSocket.RightHand;
+            if (oldModel == null) return;
 
-            if (weapon.type != WeaponType.Ranged) return;
+            if (Application.isPlaying)
+                Destroy(oldModel);
+            else
+                DestroyImmediate(oldModel);
+        }
+
+        /// <summary> 旧资产用 ParentConstraint 切插槽；运行时实例改由直接父子挂载统一管理。 </summary>
+        private static void DisableLegacyParentConstraints(GameObject model)
+        {
+            ParentConstraint[] constraints = model.GetComponentsInChildren<ParentConstraint>(true);
+            for (int i = 0; i < constraints.Length; i++)
+            {
+                constraints[i].constraintActive = false;
+                constraints[i].enabled = false;
+            }
+        }
+
+        /// <summary> 把枪械常驻实例重挂到目标插槽，并恢复 Prefab 自带的旋转与缩放。 </summary>
+        private void ApplyRangedSocket(WeaponModelSocket requestedSocket)
+        {
+            WeaponModelSocket actualSocket = requestedSocket;
+            Transform target = GetSocketTransform(actualSocket);
+            if (target == null && actualSocket != WeaponModelSocket.RightHand)
+            {
+                WarnMissingSocketOnce(actualSocket);
+                actualSocket = WeaponModelSocket.RightHand;
+                target = GetSocketTransform(actualSocket);
+            }
+
+            _rangedSocket = actualSocket;
+            if (target == null)
+            {
+                WarnMissingSocketOnce(actualSocket);
+                return;
+            }
+            if (_rangedModel == null) return;
+
+            Transform modelTransform = _rangedModel.transform;
+            modelTransform.SetParent(target, false);
+            modelTransform.localPosition = Vector3.zero;
+            modelTransform.localRotation = _rangedModelLocalRotation;
+            modelTransform.localScale = _rangedModelLocalScale;
+        }
+
+        /// <summary> 把双刀统一摆到「手上」或「腰侧」；插槽朝向负责姿态差异，刀只保持 Prefab 自带旋转。 </summary>
+        private void ApplyKnifeSocket(bool inHands)
+        {
+            _knivesInHands = inHands;
+            if (meleeKnifeRight != null)
+            {
+                Transform target = inHands ? rightHandAttachPoint : waistRightAttachPoint;
+                WeaponModelSocket socket = inHands ? WeaponModelSocket.RightHand : WeaponModelSocket.WaistRight;
+                ReparentKnife(meleeKnifeRight, target, socket, _knifeRightLocalRotation, _knifeRightLocalScale);
+            }
+            if (meleeKnifeLeft != null)
+            {
+                Transform target = inHands ? leftHandAttachPoint : waistLeftAttachPoint;
+                WeaponModelSocket socket = inHands ? WeaponModelSocket.LeftHand : WeaponModelSocket.WaistLeft;
+                ReparentKnife(meleeKnifeLeft, target, socket, _knifeLeftLocalRotation, _knifeLeftLocalScale);
+            }
+        }
+
+        /// <summary> 重挂单把刀到目标插槽；缺挂点时降级到右手，找不到任何可用挂点则告警并保留原位。 </summary>
+        private void ReparentKnife(
+            Transform knife,
+            Transform target,
+            WeaponModelSocket socket,
+            Quaternion localRotation,
+            Vector3 localScale)
+        {
+            if (target == null && socket != WeaponModelSocket.RightHand)
+            {
+                WarnMissingSocketOnce(socket);
+                target = rightHandAttachPoint;
+            }
+            if (target == null)
+            {
+                WarnMissingSocketOnce(socket);
+                return;
+            }
+
+            knife.SetParent(target, false);
+            knife.localPosition = Vector3.zero;
+            knife.localRotation = localRotation;
+            knife.localScale = localScale;
+        }
+
+        /// <summary> 获取插槽引用；只读缓存，不在动画事件或攻击热路径查找层级。 </summary>
+        private Transform GetSocketTransform(WeaponModelSocket socket)
+        {
+            switch (socket)
+            {
+                case WeaponModelSocket.LeftHand:
+                    return leftHandAttachPoint;
+                case WeaponModelSocket.Back:
+                    return backAttachPoint;
+                case WeaponModelSocket.WaistRight:
+                    return waistRightAttachPoint;
+                case WeaponModelSocket.WaistLeft:
+                    return waistLeftAttachPoint;
+                case WeaponModelSocket.RightHand:
+                default:
+                    return rightHandAttachPoint != null
+                        ? rightHandAttachPoint
+                        : _equipment != null ? _equipment.RightHandAttachPoint : null;
+            }
+        }
+
+        /// <summary> 缓存枪械实例的枪口；只在武器实例生成时查找一次层级。 </summary>
+        private void CacheRangedMuzzle(WeaponConfig weapon)
+        {
+            _rangedMuzzle = null;
+            if (weapon == null || weapon.type != WeaponType.Ranged || _rangedModel == null) return;
             if (!string.IsNullOrWhiteSpace(weapon.muzzleNodePath))
-                _weaponMuzzle = _weaponModel.transform.Find(weapon.muzzleNodePath);
-            if (_weaponMuzzle == null)
+                _rangedMuzzle = _rangedModel.transform.Find(weapon.muzzleNodePath);
+            if (_rangedMuzzle == null)
                 WarnMissingMuzzleOnce(weapon);
         }
 
-        /// <summary> 返回当前武器缓存的枪口；缺失时回退武器挂点，不在攻击热路径查找节点。 </summary>
+        /// <summary> 缺失插槽每类只警告一次，避免循环剪辑的动画事件刷屏。 </summary>
+        private void WarnMissingSocketOnce(WeaponModelSocket socket)
+        {
+            if (!_warnedMissingSocketIds.Add((int)socket)) return;
+            Debug.LogWarning(
+                "[CharacterAnimationController] 缺少武器插槽 " + socket + "，模型将回退到可用挂点",
+                this);
+        }
+
+        /// <summary> 返回当前枪械缓存的枪口；缺失时回退右手挂点，不在攻击热路径查找节点。 </summary>
         public bool TryGetAttackOrigin(WeaponConfig weapon, out Vector3 origin)
         {
-            if (weapon != null && weapon == _weaponModelWeapon && _weaponMuzzle != null)
+            if (weapon != null && weapon == _rangedWeapon && _rangedMuzzle != null
+                && _rangedSocket == WeaponModelSocket.RightHand && !_isDeadPresentation)
             {
-                origin = _weaponMuzzle.position;
+                origin = _rangedMuzzle.position;
                 return true;
             }
 
-            Transform fallback = weaponAttachPoint;
+            Transform fallback = rightHandAttachPoint;
             if (fallback == null && _equipment != null)
                 fallback = _equipment.RightHandAttachPoint;
             if (fallback != null)
@@ -568,7 +850,8 @@ namespace Role.Controllers
         public bool IsLeftHandIkRequested => _isLeftHandIkRequested;
 
         // 命令字面量来自 CombatGirls 资产包剪辑内的动画事件参数，不能改名，故集中在此
-        private const string CommandToRightHand = "To_Hand_R_Socket";         // 武器切到右手插槽
+        private const string CommandToRightHand = "To_Hand_R_Socket";         // 枪切到右手插槽
+        private const string CommandToBack = "To_Put_Socket_Rifle";           // 枪切到背挂插槽
         private const string CommandIkOnLeftHandle = "IK_ON_Left_Handle";     // 左手 IK 扶枪：开
         private const string CommandIkOffLeftHandle = "IK_OFF_Left_Handle";   // 左手 IK 扶枪：关
 
@@ -577,6 +860,7 @@ namespace Role.Controllers
         /// <summary>
         /// 字符串命令入口。Animator 所在物体的 CharacterAnimatorEventRelay 接收 Animation Event 后转发到这里，
         /// 因此本组件可安全挂在角色根节点或模型子节点，不再受 Unity 动画事件同物体限制。
+        /// 注意：这些命令只作用于枪械（枪在右手/背挂之间切换）；双刀由控制器按装备状态直接驱动。
         /// </summary>
         public void SwitchSocketByString(string commands)
         {
@@ -598,9 +882,8 @@ namespace Role.Controllers
         }
 
         /// <summary>
-        /// 单条命令分发。资产包原语义（见 Rifle_Full_Body.prefab 的 Character_Weapon_Controller）是
-        /// 用 ParentConstraint 在 Hand_R_Socket / Put_Socket_Rifle / add_weapon_r 之间切权重；
-        /// 我们不做多插槽约束（武器模型常驻右手挂点），故只认与实际表现相关的命令，其余静默忽略。
+        /// 单条命令分发。直接父子挂载替代资产包 ParentConstraint 的权重切换，
+        /// 保留原始命令与免分配解析，未知命令继续安全忽略。
         /// </summary>
         private void DispatchSocketCommand(string source, int start, int end)
         {
@@ -624,12 +907,15 @@ namespace Role.Controllers
 
             if (CommandEquals(source, start, end, CommandToRightHand))
             {
-                // 武器模型本就常驻右手挂点，无需切换；这里显式列出，便于确认「命令已被识别」
+                if (_isDeadPresentation) return;
+                _ignoreStorageSocketCommands = false;
+                ApplyRangedSocket(WeaponModelSocket.RightHand);
                 return;
             }
 
-            // 其余命令（To_Put_Socket_Rifle / To_add_weapon_r 等收纳挂点）对应资产包的多插槽约束展示，
-            // 我们没有对应系统，静默忽略。将来做「背到背后 / 收枪」时在此扩展即可。
+            if (_ignoreStorageSocketCommands) return;
+            if (CommandEquals(source, start, end, CommandToBack))
+                ApplyRangedSocket(WeaponModelSocket.Back);
         }
 
         /// <summary> 区间子串与期望命令的免分配、忽略大小写比较 </summary>

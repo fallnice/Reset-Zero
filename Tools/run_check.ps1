@@ -1,12 +1,13 @@
 # Auto check script (P0: AI self-check loop).
-# Runs five core checks in one shot, degrading gracefully when Unity is absent:
+# Runs six core checks in one shot, degrading gracefully when Unity is absent:
 #   0. Static check    - plain-text audit of .cs/.unity/.prefab (NO Unity needed)
 #   1. Compile check   - headless compile, grep "error CS" in the Unity log
 #   2. Crosshair rule  - no-scene controller/view lifecycle contract
 #   3. Ranged aim rule - no-scene camera/muzzle trajectory contract
-#   4. Scene audit     - load scenes and verify runtime-critical references
+#   4. Weapon sockets  - no-scene model socket and lifecycle contract
+#   5. Scene audit     - load scenes and verify runtime-critical references
 #
-# If Unity.exe cannot be found, checks 1-4 are skipped and the script still
+# If Unity.exe cannot be found, checks 1-5 are skipped and the script still
 # reports a meaningful result for check 0 (the "no Unity installed" case).
 #
 # Usage:
@@ -148,6 +149,7 @@ if ($Unity) { Write-Host "[AutoCheck] Unity: $Unity" }
 $compilePass = $null   # $null = skipped
 $crosshairPass = $null # $null = skipped
 $rangedAimPass = $null # $null = skipped
+$weaponSocketPass = $null # $null = skipped
 $auditPass = $null     # $null = skipped
 $playPass = $null      # $null = skipped (only runs with -IncludePlayMode)
 $tacticsPass = $null   # $null = skipped (only runs with -IncludeTactics)
@@ -166,7 +168,7 @@ if ($Unity) {
     }
 
     # ---------- Step 1: Compile check ----------
-    Write-Host '[1/5] Compile check (takes 1-2 min) ...'
+    Write-Host '[1/6] Compile check (takes 1-2 min) ...'
     $compileLog = Join-Path $env:TEMP 'unity_compile_check.log'
     if (Test-Path $compileLog) { Remove-Item $compileLog -Force }
     $compileExit = Invoke-UnityBatchWithRetry -LogPath $compileLog
@@ -188,7 +190,7 @@ if ($Unity) {
     }
 
     # ---------- Step 2: Crosshair rule audit ----------
-    Write-Host '[2/5] Crosshair rule audit ...'
+    Write-Host '[2/6] Crosshair rule audit ...'
     $crosshairLog = Join-Path $env:TEMP 'unity_crosshair_rule_audit.log'
     $crosshairRunLog = Join-Path $env:TEMP 'unity_crosshair_rule_run.log'
     if (Test-Path $crosshairLog) { Remove-Item $crosshairLog -Force }
@@ -210,7 +212,7 @@ if ($Unity) {
     }
 
     # ---------- Step 3: Ranged aim rule audit ----------
-    Write-Host '[3/5] Ranged aim rule audit ...'
+    Write-Host '[3/6] Ranged aim rule audit ...'
     $rangedAimLog = Join-Path $env:TEMP 'unity_ranged_aim_rule_audit.log'
     $rangedAimRunLog = Join-Path $env:TEMP 'unity_ranged_aim_rule_run.log'
     if (Test-Path $rangedAimLog) { Remove-Item $rangedAimLog -Force }
@@ -231,8 +233,30 @@ if ($Unity) {
         $rangedAimPass = $false
     }
 
-    # ---------- Step 4: Scene audit ----------
-    Write-Host '[4/5] Scene audit ...'
+    # ---------- Step 4: Weapon socket rule audit ----------
+    Write-Host '[4/6] Weapon socket rule audit ...'
+    $weaponSocketLog = Join-Path $env:TEMP 'unity_weapon_socket_rule_audit.log'
+    $weaponSocketRunLog = Join-Path $env:TEMP 'unity_weapon_socket_rule_run.log'
+    if (Test-Path $weaponSocketLog) { Remove-Item $weaponSocketLog -Force }
+    if (Test-Path $weaponSocketRunLog) { Remove-Item $weaponSocketRunLog -Force }
+
+    try {
+        $null = Invoke-UnityBatch -LogPath $weaponSocketRunLog -ExecuteMethod 'EditorTools.WeaponSocketRuleCheck.RunFromCommandLine' -NoQuit
+    } catch {
+        Write-Host "[WARN] Weapon socket rule run did not finish cleanly: $($_.Exception.Message)"
+    }
+
+    if (Test-Path $weaponSocketLog) {
+        Get-Content $weaponSocketLog | ForEach-Object { Write-Host ("  " + $_) }
+        $weaponSocketPass = [bool](Select-String -Path $weaponSocketLog -Pattern 'WEAPON_SOCKET_RULE_AUDIT_RESULT: PASS' -Quiet)
+    } else {
+        Write-Host "[FAIL] Weapon socket rule log not generated: $weaponSocketLog"
+        Write-Host "       Unity run log: $weaponSocketRunLog"
+        $weaponSocketPass = $false
+    }
+
+    # ---------- Step 5: Scene audit ----------
+    Write-Host '[5/6] Scene audit ...'
     $auditLog = Join-Path $env:TEMP 'unity_scene_audit.log'
     $auditRunLog = Join-Path $env:TEMP 'unity_scene_audit_run.log'
     if (Test-Path $auditLog) { Remove-Item $auditLog -Force }
@@ -334,6 +358,7 @@ Write-Host ("[AutoCheck] Static  : " + $(if ($staticPass) { 'PASS' } else { 'FAI
 Write-Host ("[AutoCheck] Compile : " + $(if ($null -eq $compilePass) { 'SKIPPED' } elseif ($compilePass) { 'PASS' } else { 'FAIL' }))
 Write-Host ("[AutoCheck] Crosshair: " + $(if ($null -eq $crosshairPass) { 'SKIPPED' } elseif ($crosshairPass) { 'PASS' } else { 'FAIL' }))
 Write-Host ("[AutoCheck] RangedAim: " + $(if ($null -eq $rangedAimPass) { 'SKIPPED' } elseif ($rangedAimPass) { 'PASS' } else { 'FAIL' }))
+Write-Host ("[AutoCheck] Socket  : " + $(if ($null -eq $weaponSocketPass) { 'SKIPPED' } elseif ($weaponSocketPass) { 'PASS' } else { 'FAIL' }))
 Write-Host ("[AutoCheck] Scene   : " + $(if ($null -eq $auditPass) { 'SKIPPED' } elseif ($auditPass) { 'PASS' } else { 'FAIL' }))
 if ($IncludePlayMode) {
     Write-Host ("[AutoCheck] PlayMode: " + $(if ($null -eq $playPass) { 'SKIPPED' } elseif ($playPass) { 'PASS' } else { 'FAIL' }))
@@ -351,6 +376,7 @@ $overallPass = ($staticPass) -and
                ($null -eq $compilePass -or $compilePass) -and
                ($null -eq $crosshairPass -or $crosshairPass) -and
                ($null -eq $rangedAimPass -or $rangedAimPass) -and
+               ($null -eq $weaponSocketPass -or $weaponSocketPass) -and
                ($null -eq $auditPass -or $auditPass) -and
                ($null -eq $playPass -or $playPass) -and
                ($null -eq $tacticsPass -or $tacticsPass) -and

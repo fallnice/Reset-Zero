@@ -76,6 +76,12 @@ namespace Role.Controllers
         /// <summary> 即将收起当前武器（换装第一段开始）；表现层据此在旧动画集上播「收武器」 </summary>
         public event Action<WeaponConfig> UnequipStarted;
 
+        /// <summary> 收起阶段被取消；表现层恢复当前武器并屏蔽旧剪辑迟到的收纳事件。 </summary>
+        public event Action<WeaponConfig> UnequipCancelled;
+
+        /// <summary> 当前武器被丢弃；表现层据此销毁被丢弃武器的常驻模型（切换保留、丢弃销毁）。 </summary>
+        public event Action<WeaponConfig> WeaponDropped;
+
         /// <summary> 当前角色成功提交一次攻击；冷却或状态阻断时不触发 </summary>
         public event Action<WeaponConfig> AttackCommitted;
 
@@ -248,12 +254,18 @@ namespace Role.Controllers
             }
             if (!TryGetSlotIndex(_currentSlot, out int index)) return false;
 
+            // 丢弃允许打断 Put/Take；先通知表现层取消收起，避免接替武器沿用旧收纳插槽。
+            CancelSwitch();
             WeaponConfig dropped = _currentWeapon;
 
             _slots[index] = null;
             _nextAttackAllowedTimes[index] = 0f;
 
             SpawnDroppedPickup(dropped);
+
+            // 先通知表现层销毁被丢弃武器的常驻模型，再接替剩余槽位：否则 ApplyEquipped 会把
+            // 被丢的枪当成「切换到近战」而保留在背上，与丢弃语义冲突。
+            WeaponDropped?.Invoke(dropped);
 
             // 丢完立刻接替剩余槽位里的武器：近战（Weapon_Saw）是开局默认装备、一直压在 Melee 槽里，
             // 所以丢枪的正确表现是「掏出刀」而不是「变成空手」。三个槽都空才是真·空手（newWeapon=null）。
@@ -378,12 +390,15 @@ namespace Role.Controllers
             UnequipStarted?.Invoke(_currentWeapon);
         }
 
-        /// <summary> 取消尚未落位的切换（只可能发生在 Put 阶段） </summary>
+        /// <summary> 取消尚未完成的切换；Put 被取消时额外通知表现层恢复当前武器。 </summary>
         private void CancelSwitch()
         {
+            bool wasUnequipping = _phase == SwitchPhase.Put;
             _pendingWeapon = null;
             _phase = SwitchPhase.None;
             _switchTimer = 0f;
+            if (wasUnequipping && _currentWeapon != null)
+                UnequipCancelled?.Invoke(_currentWeapon);
         }
 
         private void CompleteSwitch()
